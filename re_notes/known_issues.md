@@ -10,13 +10,15 @@ investigation rounds after, `issue #N` cross-reference form.
 
 ## Index
 
-- [#1](#1-motion-blur-post-process-pass-produces-no-visible-effect) — Motion blur post-process pass produces no visible effect — **Investigating**
+- [#1](#1-motion-blur-post-process-pass-produces-no-visible-effect) — Motion blur post-process pass produces no visible effect — **Resolved (not a DXVK bug)**
+- [#2](#2-dlss-required-vk_nvx-extensions-never-enabled-on-native-windows) — DLSS-required `VK_NVX_*` extensions never enabled on native Windows — **Partially Resolved**
+- [#3](#3-curved-surface-tessellation-pn-triangles-for-d3d9-draws) — Curved-surface tessellation (PN triangles) for D3D9 draws — **Investigating**
 
 ---
 
 ## #1: Motion blur post-process pass produces no visible effect
 
-**Status: Investigating.**
+**Status: Resolved (not a DXVK bug) — root cause was in `MW32011NCP`'s own game-logic code, fixed there, unrelated to this fork's own source. See the "Resolution" section at the bottom for the full story; the investigation trail below is preserved as-written for the real, useful DXVK-source-level findings it turned up along the way.**
 
 ### Summary
 
@@ -103,13 +105,176 @@ direct reads of this project's own DXVK source (not assumed):
   isolates the bug to the shared capture/composite pipeline itself, not
   anything motion-blur-specific.
 
+### Resolution, 2026-09-23 (same day) — not a DXVK bug at all
+
+A real, working native-Windows DXVK build toolchain was set up (MSYS2 +
+MinGW-w64 GCC + Meson + Ninja + glslang, plus the pinned Vulkan-Headers/
+SPIRV-Headers/libdisplay-info/dxbc-spirv submodule commits this fork's
+`git subtree` merge preserved as gitlinks but never fetched), producing a
+genuine, working, diagnostic-instrumented build of this fork
+(`Logger::warn` added to `D3D9DeviceEx::DrawPrimitiveUP` in
+`src/d3d9/d3d9_device.cpp`, since reverted — this project's own diagnostic
+build was a real, live-tested artifact, not a permanent source change).
+Live-testing that build did not itself reveal the cause, but it enabled the
+decisive test: **keyboard/mouse motion blur was confirmed working
+correctly under this exact DXVK build** ("blur works on vulkan"). If this
+fork's own D3D9-to-Vulkan translation were the real cause, K+M motion blur
+would show the identical symptom controller did — it didn't. This
+conclusively rules out DXVK/the Vulkan backend as the cause.
+
+The real bug was in `MW32011NCP`'s own `proxy_d3d9/src/analog_input_hooks_x64.cpp`
+(`Hook_MovementTick`) — a same-day commit (`fa3ae124f`) had replaced the
+previously-working controller/gyro-only direct motion-blur delta capture
+with a universal pre/post-native-call accumulator diff, intending to add
+real K+M support. It did fix K+M, but broke controller: a real, large
+single-tick controller-stick delta does not round-trip through the native
+compressed usercmd angle-pack step the same way a small, natural mouse
+delta does, so the diff under-reported the true controller-intended delta.
+Fixed on the `MW32011NCP` side with a hybrid capture (direct controller/
+gyro values when they contributed this tick, the diff technique only when
+neither did) — see `MW32011NCP/re_notes/known_issues_x64.md` issue #2's
+own newest round for the complete root-cause and fix record. Live-confirmed
+fixed by the user the same day.
+
+**What this means for this fork going forward**: no real, confirmed
+MW3/IW5-specific DXVK patch exists yet. The real, useful outcome of this
+investigation is the now-working DXVK build toolchain itself (genuine
+groundwork for whatever future MW3-specific DXVK quirk actually does turn
+up — see `CLAUDE.md`'s own framing: "the fork will stay useful for future
+issues and bugs"), plus five real, source-grounded DXVK behaviors now
+directly confirmed correct for this engine's usage pattern (see "What's
+confirmed" above) that a future investigation won't need to re-derive.
+
+Also corrected here: the "VULKAN 60 FPS 16.6ms" on-screen corner text
+originally cited elsewhere in this project's docs as "DXVK's own built-in
+HUD indicator" is a real misattribution — it's RivaTuner Statistics
+Server's own overlay, unrelated to DXVK (this fork's own real HUD, gated
+behind the `DXVK_HUD` environment variable, was never enabled during this
+investigation).
+
 ### Cross-references
 
 - `MW32011NCP/re_notes/known_issues_x64.md` issue #2 — the full,
   chronological live-test/investigation trail on the game-mod side,
   including the real positive finding (frame pacing/smoothness under
   DXVK reported as "the best the game has ever felt") independent of this
-  specific bug.
+  specific bug, and the complete root-cause/fix record for the real bug.
 - `MW32011NCP/re_notes/x64_migration/vulkan_dlss_pipeline_research.md` —
   the broader Vulkan/DLSS architecture research this DXVK integration
   serves.
+
+---
+
+## #2: DLSS-required `VK_NVX_*` extensions never enabled on native Windows
+
+**Status: Partially Resolved — `dxvk.enableNvCudaInteropNative` built and live-confirmed working (both extensions report `1`, previously `0`). A second, separate patch (`DXVK_VULKAN_LOADER_OVERRIDE`) for Streamline's mandatory swapchain hooks is written and build-verified, not yet live-tested. The actual `slGetFeatureRequirements(DLSS)` call still failed on the same live run (`eErrorFeatureMissing`) — root cause was unrelated to this issue (the DLSS plugin binaries were never deployed alongside the interposer; fixed on the `MW32011NCP` side via embedding, 2026-09-24) — a fresh live run with that fix in place hasn't happened yet.**
+
+### Summary
+
+`MW32011NCP`'s `[Video] GraphicsApi=Vulkan` mode integrates NVIDIA
+Streamline (DLSS) directly against the `VkDevice` this DXVK build creates,
+registering it via `slSetVulkanInfo`. DLSS on Vulkan needs
+`VK_NVX_binary_import` and `VK_NVX_image_view_handle` enabled on that
+device — DXVK's own `dxvk.conf` documents them as the "VK_NVX_* extensions
+that are required for DLSS".
+
+Upstream `v3.1.1` disables both unconditionally unless running under
+winevulkan (`DxvkDeviceCapabilities::disableUnusedFeatures`,
+`src/dxvk/dxvk_device_info.cpp`: `!env::isWineVulkan()` in the same
+condition as the 32-bit/safe-mode/`enableNvCudaInterop` checks). Upstream
+only expects DLSS through dxvk-nvapi under Proton/Wine. On native Windows
+no config key or environment variable turns them back on, and a host
+cannot add device extensions from outside: DXVK calls `vkCreateDevice`
+itself, and this version has no device-import interop API (no
+`ImportDevice`/`QueryDeviceExtensions` in `src/d3d9/d3d9_interfaces.h`).
+
+### Patch (2026-09-24)
+
+New option `dxvk.enableNvCudaInteropNative` (`bool`, default `False`,
+`src/dxvk/dxvk_options.h`/`.cpp`, documented in `dxvk.conf`). The gate
+becomes "winevulkan OR this option", with every other existing condition
+unchanged. If device creation fails with the extensions enabled, DXVK's
+existing safe-mode retry (`DxvkAdapter::createDevice`) creates the device
+without them.
+
+- **Not game-specific**: off by default, so behavior is identical to
+  upstream for every game unless a host sets it (e.g. via `DXVK_CONFIG`).
+  No executable-detection gate is needed because nothing IW5-specific
+  changes. Candidate for proposing upstream.
+- **Live-confirmed 2026-09-24**: built via the real MinGW/Meson/Ninja
+  toolchain, swapped into `MW32011NCP`'s deployed install, and run against
+  the live game with `DXVK_CONFIG=dxvk.enableNvCudaInteropNative=True`.
+  The real DXVK device-info log showed both `VK_NVX_binary_import` and
+  `VK_NVX_image_view_handle` reporting `1` (previously `0` against stock
+  `v3.1.1`) — the gate change works as designed.
+
+### Second patch (2026-09-24): `DXVK_VULKAN_LOADER_OVERRIDE`
+
+DXVK resolves `vkGetInstanceProcAddr` from a plain
+`LoadLibraryA("vulkan-1.dll")` (`src/vulkan/vulkan_loader.cpp`) — Streamline's
+manual-hooking mode still needs its own `sl.interposer.dll` acting as the
+actual Vulkan loader for its mandatory swapchain/present hooks
+(`ProgrammingGuideManualHooking.md` section 2.7); `slSetVulkanInfo` alone
+isn't sufficient for that. New env var `DXVK_VULKAN_LOADER_OVERRIDE`: when
+set to an absolute path, tried via `LoadLibraryA` first, before the normal
+winevulkan/vulkan-1 search — unset/empty behaves identically to upstream. A
+path rather than a bare name, since a host that extracts/embeds
+`sl.interposer.dll` to a private location (as `MW32011NCP` now does, via
+`%LOCALAPPDATA%`) can't rely on the normal DLL search order finding it. Not
+game-specific, no executable-detection gate needed, same reasoning as the
+first patch. `MW32011NCP`'s own `TryLoadVendoredDxvk()` sets this env var
+(alongside `DXVK_CONFIG`) whenever `StreamlineEnabled=1`, before DXVK's own
+`d3d9.dll` is loaded.
+
+- **Build-verified**: real ninja build, confirmed via a string check on the
+  built `d3d9.dll`.
+- **Not yet live-tested**: needs a real Streamline session to confirm
+  `sl.interposer.dll` actually intercepts DXVK's Vulkan calls correctly
+  through this path, rather than just loading without error.
+
+### Remaining work under this issue
+
+- Live-test `DXVK_VULKAN_LOADER_OVERRIDE` against a real Streamline
+  session (confirm interception, not just successful load).
+- Re-run the live test now that `MW32011NCP`'s own DLSS-plugin deployment
+  gap is fixed (`sl.dlss.dll`/`nvngx_dlss.dll` were vendored but never
+  reaching the deployed `streamline/` folder — now embedded and extracted
+  automatically) — confirm `slGetFeatureRequirements(DLSS)` succeeds and
+  inspect the real reported queue/extension/feature requirements.
+- Any further Vulkan 1.2/1.3 features or queues Streamline reports as
+  required (logged by `MW32011NCP` at init) that DXVK does not already
+  enable.
+
+### Cross-references
+
+- `MW32011NCP/re_notes/x64_migration/vulkan_dlss_pipeline_research.md`
+  sections 2.7 and 4.4 — the Streamline integration this serves.
+- `MW32011NCP/proxy_d3d9/src/streamline_integration_x64.cpp` — the host
+  side (`slSetVulkanInfo`, DLSS requirements logging).
+
+## #3: Curved-surface tessellation (PN triangles) for D3D9 draws
+
+**Status: Investigating — design settled 2026-12-08, baseline fork build working, no tessellation code yet.** A general, opt-in, off-by-default capability: the host marks which draws to tessellate, and this fork curves them with PN triangles. It contains no MW3-specific code, so it needs no game-identity gate (this file's charter, requirement 3's 2026-09-24 clarification). `MW32011NCP` is the first host.
+
+### Design (2026-12-08)
+
+D3D9 has no tessellation stage, so it has to be added during translation. The first attempt (branch `k8se10-dxvk-tessellation`, merged and reverted on `MW32011NCP` 2026-09-30/10-01 while that repo bisected an unrelated image-pool bug; it compiled but never ran in game) tessellated the vertex shader's outputs. That is the wrong place: the outputs are already in clip space, and nothing says which output is the normal. The new design:
+
+1. **The game's vertex shader still runs at each triangle corner.** Every new vertex linearly blends the corners' outputs (texcoords, colour, lighting terms), which is correct for them.
+2. **Only the position is recomputed, in object space.** The evaluation stage curves the object-space position with PN triangles (Vlachos et al. 2001), using normals decoded from the input whose vertex-declaration usage is NORMAL. It then runs the position path of the game's own vertex shader on that point, so the world/view/projection transform stays the game's.
+3. **Why raw inputs can't simply be blended before the vertex shader:** IW5 packs its texcoords as custom 16-bit floats split across bytes (decoded with `frc`/`exp`), so blending raw input bytes gives garbage.
+4. **The host tags draws and supplies the normal decode** through a fork interop call (same channel as the existing `ID3D9VkInteropDevice` use). The decode is parameterised as `n = (v*scale + bias).xyz * (v*scale + bias).w`.
+5. **Split count comes from on-screen size**, so distant objects cost nothing.
+
+### IW5 findings used by the host (2026-12-08)
+
+- Model vertex shaders (e.g. `vs_lp_sm_skin_sun_fog_tc0_dtex_sm3`, disassembled with `fxc -dumpbin` from `tools/iw5oat`'s `sp_dubai` dump) read `dcl_position v0` (float3), `dcl_color v1`, `dcl_texcoord v2` (packed 16-bit floats) and `dcl_normal v3`.
+- The normal decode is `mad r0, v3, (1/127, 1/127, 1/127, 1/255), (-1, -1, -1, 192/255)` then `r0.xyz *= r0.w`: IW's packed unit vector, read from raw bytes (UBYTE4, inferred from the /127 scale, not yet confirmed from the declaration).
+- Position is `worldMatrix` (c4-c7) then `viewProjectionMatrix` (c0-c3), an affine transform of `v0` alone.
+- IW5 skins on the CPU into a dynamic vertex buffer, so "skin" shaders see already-deformed positions.
+- PN triangles round hard edges, so they suit characters and weapons but turn boxy world geometry (crates, walls) into blobs. World geometry is out of scope until a displacement stage exists.
+
+### Build (2026-12-08)
+
+Native MinGW build from an MSYS2 MINGW64 shell (g++ 15.2.0, Meson 1.9.0, Ninja 1.13.1, glslang), build directory outside the repo: `meson setup --buildtype release --strip -Denable_d3d8=false -Denable_d3d10=false -Denable_d3d11=false -Denable_dxgi=false <builddir>`, then `ninja -C <builddir>`. Produces a 10.8 MB `d3d9.dll` (imports msvcrt, where the official release imports the UCRT). No cross file needed.
+

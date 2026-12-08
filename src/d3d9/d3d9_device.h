@@ -926,9 +926,6 @@ namespace dxvk {
     void Flush();
     void FlushAndSync9On12();
 
-    void BeginFrame(Rc<DxvkLatencyTracker> LatencyTracker, uint64_t FrameId);
-    void EndFrame(Rc<DxvkLatencyTracker> LatencyTracker);
-
     template <uint32_t Index>
     void UpdateAnyColorWrites();
 
@@ -1100,6 +1097,10 @@ namespace dxvk {
 
     HRESULT InitialReset(D3DPRESENT_PARAMETERS* pPresentationParameters, D3DDISPLAYMODEEX* pFullscreenDisplayMode);
 
+    D3D9SwapChainEx* GetHeadSwapChain(UINT iSwapChain) const;
+
+    uint32_t GetHeadCount() const;
+
     /**
      * \brief Returns the allocator used for unmappable system memory texture data
      */
@@ -1207,6 +1208,16 @@ namespace dxvk {
     bool Is9On12Device() const {
       return m_d3d9On12Args.Enable9On12;
     }
+
+    /**
+     * \brief Whether the device can tessellate (MW32011DXVK extension)
+     */
+    BOOL IsTessellationSupported();
+
+    /**
+     * \brief Sets tessellation for the following draws (MW32011DXVK extension)
+     */
+    HRESULT SetDrawTessellation(const D3D9VkExtTessellationDesc* pDesc);
 
     D3D9Adapter* GetAdapter() const {
       return m_adapter;
@@ -1440,6 +1451,17 @@ namespace dxvk {
 
     bool UseProgrammableVS();
 
+    /**
+     * \brief Picks the tessellation variant for an indexed draw
+     *
+     * \returns The variant to use, or \c nullptr to draw normally
+     */
+    const D3D9TessShaderSet::Variant* GetDrawTessVariant(D3DPRIMITIVETYPE PrimitiveType);
+
+    void BindTessVariant(const D3D9TessShaderSet::Variant* pVariant);
+
+    void UnbindTessVariant();
+
     bool UseProgrammablePS();
 
     uint32_t GetAlphaTestPrecision(D3D9Surface* rt);
@@ -1603,6 +1625,7 @@ namespace dxvk {
     Com<D3D9Surface, false>         m_autoDepthStencil;
 
     Com<D3D9SwapChainEx, false>     m_implicitSwapchain;
+    std::vector<Com<D3D9SwapChainEx, false>> m_groupHeads;
 
     D3D9ShaderOptions               m_shaderOptions;
     DxvkShaderOptions               m_dxvkShaderOptions;
@@ -1663,7 +1686,6 @@ namespace dxvk {
 
     Rc<sync::Fence>                 m_submissionFence;
     uint64_t                        m_submissionId = 0ull;
-    DxvkSubmitStatus                m_submitStatus;
 
     uint64_t                        m_flushSeqNum = 0ull;
     GpuFlushTracker                 m_flushTracker;
@@ -1691,6 +1713,9 @@ namespace dxvk {
     D3D9SpecData                    m_specData = {};
 
     D3D9VkInteropDevice             m_d3d9Interop;
+    D3D9VkExtTessellationImpl       m_tessExt;
+    bool                            m_tessActive = false;
+    D3D9TessParams                  m_tessParams;
     D3D9ON12_ARGS                   m_d3d9On12Args = { };
     D3D9On12                        m_d3d9On12;
 

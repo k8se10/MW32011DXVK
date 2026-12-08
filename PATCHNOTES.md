@@ -11,10 +11,75 @@ investigation/reverse-engineering trail behind each entry.
 
 ## Unreleased
 
-No patches to upstream DXVK source yet — this fork currently ships
-byte-for-byte identical to upstream `v3.1.1`. Real, active investigation
-into the first candidate fix (see `re_notes/known_issues.md` issue #1: a
-motion-blur post-process pass, real in the sibling `MW32011NCP` project,
-runs correctly by every external signal under this DXVK build but produces
-no visible effect) is underway; nothing has been isolated to a specific
-DXVK source change yet.
+**Summary:** Synced to upstream DXVK `v3.2.1` (2026-12-08). Adds an opt-in,
+host-driven curved-surface tessellation extension (`ID3D9VkExtTessellation`,
+PN triangles on indexed D3D9 draws), off unless a host turns it on. Also
+carries two patches that are build/host
+prerequisites for NVIDIA Streamline/DLSS integration: an opt-in
+`dxvk.enableNvCudaInteropNative` option (live-confirmed enabling the real
+`VK_NVX_*` extensions DLSS needs), and `DXVK_VULKAN_LOADER_OVERRIDE`, an
+opt-in env var that lets a host point DXVK's Vulkan loader at a specific
+file instead of the normal winevulkan/vulkan-1 search — needed so
+Streamline's own `sl.interposer.dll` can sit in front of DXVK's
+`vkCreateInstance`/`vkCreateDevice` calls for its mandatory swapchain hooks.
+Both off by default, so behavior is unchanged unless set.
+
+### What's New
+1. **`dxvk.enableNvCudaInteropNative` (default `False`).** Upstream enables
+   `VK_NVX_binary_import`/`VK_NVX_image_view_handle` only under winevulkan,
+   so a native-Windows host running NVIDIA Streamline against DXVK's own
+   `VkDevice` can never get them — DXVK owns `vkCreateDevice`. Setting this
+   option to `True` allows them on native drivers too; the existing 32-bit,
+   safe-mode and `dxvk.enableNvCudaInterop` conditions still apply, and a
+   failed device creation still falls back to safe mode without them. Not
+   game-specific. **Live-confirmed 2026-09-24**: both extensions report `1`
+   (previously `0`) in a real DXVK device-info log with this option set. See
+   `re_notes/known_issues.md` issue #2.
+2. **`DXVK_VULKAN_LOADER_OVERRIDE` (env var, empty/unset by default).** When
+   set to an absolute path, `loadVulkanLibrary()` (`src/vulkan/vulkan_loader.cpp`)
+   tries `LoadLibraryA` on that exact path first, before falling back to the
+   normal `winevulkan.dll`/`vulkan-1.dll` search — unchanged when unset. Real
+   motivation: NVIDIA Streamline's manual-hooking mode still needs its own
+   `sl.interposer.dll` acting as the actual Vulkan loader the host's
+   `vkGetInstanceProcAddr` resolves through, so it can intercept the
+   swapchain/present entry points DLSS needs (`ProgrammingGuideManualHooking.md`
+   section 2.7) — `slSetVulkanInfo` alone (already wired on the `MW32011NCP`
+   side) isn't sufficient for that. A path, not a bare DLL name, since a host
+   that extracts/embeds `sl.interposer.dll` to a private location (as
+   `MW32011NCP` now does) can't rely on the normal DLL search order finding
+   it. Not game-specific. Not yet build-verified against a real Streamline
+   session (built clean; the interposer itself hasn't been exercised through
+   this path live yet).
+
+3. **Synced with upstream DXVK `v3.2.1`.** 260 upstream commits since the
+   fork's base (upstream `25ca63f17`, 2026-09-23) are merged, up to upstream
+   `83247ae03` ("Release 3.2.1", 2026-12-08), including new dxbc-spirv,
+   Vulkan-Headers and libdisplay-info submodule versions. Upstream rewrote
+   its commit hashes after this fork was made, so the merge is a squash
+   (upstream's changes since the base, applied on top) and the upstream
+   commit is recorded here for the next sync. The out-of-memory null check
+   in `DxvkBuffer::assignStorage` moved with upstream's refactor into
+   `dxvk_buffer.cpp`. Build note: an existing build folder needs
+   `meson setup --wipe` once, so libdisplay-info picks up upstream's
+   `pnp-ids=auto`.
+4. **Curved-surface tessellation extension (`ID3D9VkExtTessellation`),
+   preview.** A host can ask the device (`QueryInterface`) to tessellate the
+   draws it issues while a descriptor is set: indexed TRIANGLELIST draws
+   whose vertex shader has POSITION0 and NORMAL0 get a variant of that shader
+   plus generated hull and domain shaders. Triangles are curved as PN
+   triangles (Vlachos et al. 2001) in object space and mapped to clip space
+   through the vertex shader's own transform, with tessellation factors from
+   on-screen edge length. The host passes the normal decode, so nothing here
+   is game-specific, and with no descriptor set nothing changes. Variants are
+   cached per shader and parameters. Verified offline (all three stages pass
+   `spirv-val` for 64 of 69 MW3 vertex shaders, the other 5 have no normal
+   and are rejected); not yet live-tested. See `re_notes/known_issues.md`
+   issue #3.
+
+### Groundwork
+1. **Issue #1 resolved as not a DXVK bug.** A motion-blur post-process pass
+   in the sibling `MW32011NCP` project produced no visible effect under this
+   DXVK build; the real bug was in `MW32011NCP`'s own game-logic code, so no
+   patch landed for it. The native-Windows build toolchain
+   (MSYS2/MinGW-w64/Meson/Ninja/glslang) set up during that investigation
+   stays in place.
